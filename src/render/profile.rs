@@ -1,23 +1,136 @@
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 
 use serde::{de::IntoDeserializer, Deserialize, Deserializer};
 use ssbu_pia_interface::StationConnectionManager;
-use ultelier::sync_guest::{self, BufferMode, IndexMode, OverclockProfile, ResolutionLevel};
+use ultelier::sync_guest::{
+    self, BufferMode, IndexMode, OverclockConfig, OverclockProfile, ResolutionLevel,
+};
 
 use crate::{
-    input_poll::InputSnapshot,
-    net::{get_match_status, is_connected, is_in_game, is_valid_online_mode, MatchStatus},
-    render::RENDER_CONFIG,
+    input::InputSnapshot,
+    net::{get_match_status, is_connected, is_valid_online_mode, MatchStatus},
     utils::is_emulator,
+    CONFIG,
 };
+
+static mut TOGGLE_FPS_BOOST_KEYBIND: ninput::Buttons = ninput::Buttons::empty();
 
 #[repr(C)]
 #[derive(Debug, Default, Deserialize, Clone)]
 #[serde(default)]
 pub struct RenderProfileConfig {
-    menu: RenderProfile,
-    offline_match: OfflineMatchRenderProfiles,
-    online_match: OnlineMatchRenderProfiles,
+    pub menu: RenderProfile,
+    pub offline_match: OfflineMatchRenderProfiles,
+    pub online_match: OnlineMatchRenderProfiles,
+    pub overrides: RenderProfileOverrides,
+}
+
+/// Per-preset overrides. Any field left unspecified inherits the preset's
+/// built-in value.
+#[repr(C)]
+#[derive(Debug, Default, Deserialize, Clone)]
+#[serde(default)]
+pub struct RenderProfileOverrides {
+    #[serde(alias = "Vanilla")]
+    pub vanilla: RenderProfileOverride,
+    #[serde(alias = "LessLag")]
+    pub less_lag: RenderProfileOverride,
+    #[serde(alias = "LessLagUltra", alias = "LLUltra")]
+    pub less_lag_ultra: RenderProfileOverride,
+    #[serde(alias = "LessLagDoubles", alias = "LLDoubles")]
+    pub less_lag_doubles: RenderProfileOverride,
+}
+
+impl RenderProfileOverrides {
+    pub fn for_preset(&self, preset: RenderProfilePreset) -> Option<&RenderProfileOverride> {
+        match preset {
+            RenderProfilePreset::Vanilla => Some(&self.vanilla),
+            RenderProfilePreset::LessLag => Some(&self.less_lag),
+            RenderProfilePreset::LessLagUltra => Some(&self.less_lag_ultra),
+            RenderProfilePreset::LessLagDoubles => Some(&self.less_lag_doubles),
+            RenderProfilePreset::Custom => None,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Deserialize, Clone, Copy)]
+#[serde(default)]
+pub struct RenderProfileOverride {
+    pub overclock: Option<OverclockOverride>,
+    pub default_resolution: Option<ResolutionSetting>,
+    pub dynamic_resolution: Option<ResolutionSetting>,
+}
+
+#[repr(C)]
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub struct OverclockOverride {
+    pub cpu: u32,
+    pub gpu: u32,
+    pub mem: u32,
+}
+
+impl RenderProfileOverride {
+    fn apply_to(&self, rps: &mut RenderProfileSettings) {
+        if let Some(oc) = self.overclock {
+            rps.overclock = Some(oc.into());
+        }
+        if let Some(default_res) = self.default_resolution.and_then(|r| r.level()) {
+            rps.default_resolution_level = default_res;
+        }
+        if let Some(dynamic_res) = self.dynamic_resolution {
+            rps.dynamic_resolution_level = dynamic_res.level();
+        }
+    }
+}
+
+impl From<OverclockOverride> for OverclockConfig {
+    fn from(oc: OverclockOverride) -> Self {
+        OverclockConfig::new(oc.cpu, oc.gpu, oc.mem)
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolutionSetting {
+    Level(ResolutionLevel),
+    None,
+}
+
+impl ResolutionSetting {
+    pub fn level(self) -> Option<ResolutionLevel> {
+        match self {
+            Self::Level(l) => Some(l),
+            Self::None => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ResolutionSetting {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        let s = s.trim().to_ascii_lowercase();
+        let setting = match s.as_str() {
+            "none" | "off" | "disabled" => Self::None,
+            "1920x1080" | "1080p" => Self::Level(ResolutionLevel::Res1920x1080),
+            "1600x900" | "900p" => Self::Level(ResolutionLevel::Res1600x900),
+            "1280x720" | "720p" => Self::Level(ResolutionLevel::Res1280x720),
+            "1024x576" | "576p" => Self::Level(ResolutionLevel::Res1024x576),
+            "854x480" | "480p" => Self::Level(ResolutionLevel::Res854x480),
+            other => {
+                return Err(serde::de::Error::custom(format!(
+                    "invalid resolution '{other}'; expected one of 1920x1080, 1600x900, 1280x720, 1024x576, 854x480, none"
+                )))
+            }
+        };
+        Ok(setting)
+    }
 }
 
 trait MatchRenderProfiles {
@@ -96,7 +209,7 @@ pub struct RenderProfile {
 }
 
 impl RenderProfile {
-    pub fn new(preset: RenderProfilePreset, boost_enabled: bool) -> Self {
+    pub const fn new(preset: RenderProfilePreset, boost_enabled: bool) -> Self {
         let fps_boost_status = if boost_enabled {
             FPSBoostStatus::Enabled
         } else {
@@ -177,15 +290,16 @@ pub enum RenderProfilePreset {
     Custom = 4,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderProfileSettings {
-    buffer_mode: BufferMode,
-    index_mode: IndexMode,
-    default_resolution_level: ResolutionLevel,
-    dynamic_res_enabled: bool,
-    vsync_enabled: bool,
-    render_opts_enabled: bool,
-    boost_enabled: bool,
+    pub(crate) buffer_mode: BufferMode,
+    pub(crate) index_mode: IndexMode,
+    pub(crate) default_resolution_level: ResolutionLevel,
+    pub(crate) dynamic_resolution_level: Option<ResolutionLevel>,
+    pub(crate) vsync_enabled: bool,
+    pub(crate) render_opts_enabled: bool,
+    pub(crate) boost_enabled: bool,
+    pub(crate) overclock: Option<OverclockConfig>,
 }
 
 impl RenderProfileSettings {
@@ -194,52 +308,83 @@ impl RenderProfileSettings {
             buffer_mode: BufferMode::Triple,
             index_mode: IndexMode::TwoBehind,
             default_resolution_level: ResolutionLevel::Res1920x1080,
-            dynamic_res_enabled: false,
+            dynamic_resolution_level: None,
             vsync_enabled: true,
             render_opts_enabled: false,
             boost_enabled: false,
+            overclock: None,
         }
     }
     pub fn less_lag() -> Self {
-        let is_emulator = is_emulator();
+        let dynamic_res_level = match is_emulator() {
+            true => None,
+            false => Some(ResolutionLevel::Res1280x720),
+        };
         RenderProfileSettings {
             buffer_mode: BufferMode::Double,
             index_mode: IndexMode::OneBehind,
             default_resolution_level: ResolutionLevel::Res1920x1080,
-            dynamic_res_enabled: !is_emulator,
+            dynamic_resolution_level: dynamic_res_level,
             vsync_enabled: false,
             render_opts_enabled: true,
             boost_enabled: false,
+            overclock: None,
         }
     }
     pub fn less_lag_ultra() -> Self {
-        let is_emulator = is_emulator();
-        let default_res = match is_emulator {
-            true => ResolutionLevel::Res1920x1080,
-            false => ResolutionLevel::Res1024x576,
+        let (default_res_level, dynamic_res_level) = match is_emulator() {
+            true => (ResolutionLevel::Res1920x1080, None),
+            false => (
+                ResolutionLevel::Res1024x576,
+                Some(ResolutionLevel::Res854x480),
+            ),
         };
         RenderProfileSettings {
             buffer_mode: BufferMode::Double,
             index_mode: IndexMode::Immediate,
-            default_resolution_level: default_res,
-            dynamic_res_enabled: !is_emulator,
+            default_resolution_level: default_res_level,
+            dynamic_resolution_level: dynamic_res_level,
             vsync_enabled: false,
             render_opts_enabled: true,
             boost_enabled: false,
+            overclock: None,
         }
     }
     pub fn less_lag_doubles() -> Self {
+        let dynamic_res_level = match is_emulator() {
+            true => None,
+            false => Some(ResolutionLevel::Res1280x720),
+        };
         RenderProfileSettings {
             buffer_mode: BufferMode::Triple,
             index_mode: IndexMode::OneBehind,
             default_resolution_level: ResolutionLevel::Res1920x1080,
-            dynamic_res_enabled: true,
+            dynamic_resolution_level: dynamic_res_level,
             vsync_enabled: false,
             render_opts_enabled: true,
             boost_enabled: false,
+            overclock: None,
         }
     }
-    pub fn from_render_profile(rp: RenderProfile) -> Self {
+    fn preset_overclock(preset: RenderProfilePreset, is_doubles: bool) -> Option<OverclockProfile> {
+        match (preset, is_doubles) {
+            (RenderProfilePreset::Vanilla, _) => None,
+            (RenderProfilePreset::LessLagUltra, _) => Some(OverclockProfile::PerformanceFfa),
+            (
+                RenderProfilePreset::LessLag
+                | RenderProfilePreset::LessLagDoubles
+                | RenderProfilePreset::Custom,
+                true,
+            ) => Some(OverclockProfile::PerformanceFfa),
+            (
+                RenderProfilePreset::LessLag
+                | RenderProfilePreset::LessLagDoubles
+                | RenderProfilePreset::Custom,
+                false,
+            ) => Some(OverclockProfile::PerformanceSingles),
+        }
+    }
+    pub fn from_render_profile(rp: RenderProfile, is_doubles: bool) -> Self {
         let mut rps = match rp.preset {
             RenderProfilePreset::Vanilla => RenderProfileSettings::vanilla(),
             RenderProfilePreset::LessLag => RenderProfileSettings::less_lag(),
@@ -248,6 +393,16 @@ impl RenderProfileSettings {
             _ => panic!("Must specific a valid render profile"),
         };
         rps.boost_enabled = rp.boost_enabled();
+        rps.overclock = Self::preset_overclock(rp.preset, is_doubles).map(OverclockProfile::config);
+
+        let rc = &CONFIG.load().render_config;
+        if let Some(ov) = rc.render_profile_config.overrides.for_preset(rp.preset) {
+            ov.apply_to(&mut rps);
+        }
+
+        if !rc.overclocker || is_emulator() {
+            rps.overclock = None;
+        }
         rps
     }
     pub fn from_env() -> Self {
@@ -256,44 +411,13 @@ impl RenderProfileSettings {
             index_mode: sync_guest::index_mode().unwrap_or(IndexMode::TwoBehind),
             default_resolution_level: sync_guest::default_resolution_level()
                 .unwrap_or(ResolutionLevel::Res1920x1080),
-            dynamic_res_enabled: sync_guest::dynamic_resolution_level().flatten().is_some(),
+            dynamic_resolution_level: sync_guest::dynamic_resolution_level().unwrap_or(None),
             vsync_enabled: sync_guest::vsync_enabled().unwrap_or(true),
             render_opts_enabled: sync_guest::render_opts_enabled().unwrap_or(false),
             boost_enabled: sync_guest::fps_boost_enabled().unwrap_or(false),
+            overclock: sync_guest::profile::cached_overclock_profile()
+                .map(OverclockProfile::config),
         }
-    }
-    pub(crate) fn dynamic_resolution_level(&self) -> Option<ResolutionLevel> {
-        if !self.dynamic_res_enabled || is_emulator() {
-            return None;
-        }
-
-        let level = match self.default_resolution_level {
-            ResolutionLevel::Res854x480 | ResolutionLevel::Res1024x576 => ResolutionLevel::Res854x480,
-            ResolutionLevel::Res1280x720 => ResolutionLevel::Res1024x576,
-            _ => ResolutionLevel::Res1280x720,
-        };
-        Some(level)
-    }
-
-    pub fn from_bits(bits: u16) -> Option<Self> {
-        Some(Self {
-            buffer_mode: BufferMode::from_u32((bits & 0b11) as u32)?,
-            index_mode: IndexMode::from_u32(((bits >> 2) & 0b11) as u32)?,
-            default_resolution_level: ResolutionLevel::from_u32(((bits >> 4) & 0x7f) as u32)?,
-            dynamic_res_enabled: ((bits >> 11) & 1) != 0,
-            vsync_enabled: ((bits >> 12) & 1) != 0,
-            render_opts_enabled: ((bits >> 13) & 1) != 0,
-            boost_enabled: ((bits >> 14) & 1) != 0,
-        })
-    }
-    pub const fn to_bits(&self) -> u16 {
-        (self.buffer_mode as u16)
-            | ((self.index_mode as u16) << 2)
-            | ((self.default_resolution_level as u16) << 4)
-            | ((self.dynamic_res_enabled as u16) << 11)
-            | ((self.vsync_enabled as u16) << 12)
-            | ((self.render_opts_enabled as u16) << 13)
-            | ((self.boost_enabled as u16) << 14)
     }
 
     #[allow(dead_code)]
@@ -309,8 +433,8 @@ impl RenderProfileSettings {
         self.default_resolution_level
     }
     #[allow(dead_code)]
-    pub fn dynamic_res_enabled(&self) -> bool {
-        self.dynamic_res_enabled
+    pub fn dynamic_resolution_level(&self) -> Option<ResolutionLevel> {
+        self.dynamic_resolution_level
     }
     #[allow(dead_code)]
     pub fn vsync_enabled(&self) -> bool {
@@ -324,11 +448,16 @@ impl RenderProfileSettings {
     pub fn boost_enabled(&self) -> bool {
         self.boost_enabled
     }
+    #[allow(dead_code)]
+    pub fn overclock(&self) -> Option<OverclockConfig> {
+        self.overclock
+    }
 }
 
 pub struct RenderProfileManager {
     auto_mode: AtomicBool,
-    selected_profile_settings: AtomicU16,
+    is_doubles: AtomicBool,
+    selected_profile: Mutex<RenderProfile>,
 }
 
 #[allow(dead_code)]
@@ -336,7 +465,8 @@ impl RenderProfileManager {
     const fn new() -> Self {
         RenderProfileManager {
             auto_mode: AtomicBool::new(true),
-            selected_profile_settings: AtomicU16::new(RenderProfileSettings::vanilla().to_bits()),
+            is_doubles: AtomicBool::new(false),
+            selected_profile: Mutex::new(RenderProfile::new(RenderProfilePreset::Vanilla, false)),
         }
     }
     pub fn instance() -> &'static Self {
@@ -344,23 +474,23 @@ impl RenderProfileManager {
         &RENDER_PROFILE_MANAGER
     }
     pub fn selected_render_profile_settings(&self) -> RenderProfileSettings {
-        RenderProfileSettings::from_bits(self.selected_profile_settings.load(Ordering::SeqCst))
-            .unwrap()
+        RenderProfileSettings::from_render_profile(
+            self.selected_render_profile(),
+            self.is_doubles.load(Ordering::SeqCst),
+        )
     }
     pub fn active_render_profile_settings() -> RenderProfileSettings {
         RenderProfileSettings::from_env()
     }
     pub fn selected_render_profile(&self) -> RenderProfile {
-        RenderProfile::from_settings(&self.selected_render_profile_settings())
+        *self.selected_profile.lock().unwrap()
     }
     pub fn active_render_profile() -> RenderProfile {
         RenderProfile::from_settings(&Self::active_render_profile_settings())
     }
     pub fn selected_render_profile_set_boost_enabled(&self, boost_enabled: bool) {
-        let mut rps = self.selected_render_profile_settings();
-        rps.boost_enabled = boost_enabled && is_emulator();
-        self.selected_profile_settings
-            .store(rps.to_bits(), Ordering::SeqCst);
+        let mut selected_rp = self.selected_profile.lock().unwrap();
+        *selected_rp = RenderProfile::new(selected_rp.preset, boost_enabled && is_emulator());
     }
     pub fn apply_selected_profile_settings(&self) {
         Self::apply_render_profile_settings_immediate(&self.selected_render_profile_settings());
@@ -378,9 +508,7 @@ impl RenderProfileManager {
             RenderProfilePreset::Custom => RenderProfilePreset::Vanilla,
         };
         let next_rp = RenderProfile::new(next_preset, selected_rp.boost_enabled());
-        let next_rps = RenderProfileSettings::from_render_profile(next_rp);
-        self.selected_profile_settings
-            .store(next_rps.to_bits(), Ordering::SeqCst);
+        self.select_render_profile_immediate(next_rp);
         next_rp
     }
     pub fn select_prev_render_profile(&self) -> RenderProfile {
@@ -396,9 +524,7 @@ impl RenderProfileManager {
             RenderProfilePreset::Custom => RenderProfilePreset::Vanilla,
         };
         let prev_rp = RenderProfile::new(prev_preset, selected_rp.boost_enabled());
-        let prev_rps = RenderProfileSettings::from_render_profile(prev_rp);
-        self.selected_profile_settings
-            .store(prev_rps.to_bits(), Ordering::SeqCst);
+        self.select_render_profile_immediate(prev_rp);
         prev_rp
     }
     pub fn is_auto_mode(&self) -> bool {
@@ -407,7 +533,7 @@ impl RenderProfileManager {
     pub fn set_auto_mode(&self, auto_mode: bool) {
         self.auto_mode.store(auto_mode, Ordering::SeqCst);
         let num_connected_stations = StationConnectionManager::num_connected_stations();
-        self.auto_select_profile(is_valid_online_mode(), num_connected_stations > 1);
+        self.refresh_profile(is_valid_online_mode(), num_connected_stations > 1);
     }
     pub fn poll(
         &self,
@@ -415,13 +541,11 @@ impl RenderProfileManager {
         prev: ninput::Buttons,
         next: ninput::Buttons,
     ) -> bool {
-        let boost_buttons = input_snapshot.check_buttons_pressed_with_cooldown(&[
-            ninput::Buttons::L | ninput::Buttons::R | ninput::Buttons::ZL | ninput::Buttons::X,
-            ninput::Buttons::L | ninput::Buttons::R | ninput::Buttons::ZR | ninput::Buttons::X,
-        ]);
+        let boost_buttons = input_snapshot
+            .check_buttons_pressed_with_cooldown(&[unsafe { TOGGLE_FPS_BOOST_KEYBIND }]);
         if !boost_buttons.is_empty() {
-            let rps = self.selected_render_profile_settings();
-            self.selected_render_profile_set_boost_enabled(!rps.boost_enabled);
+            let rp = self.selected_render_profile();
+            self.selected_render_profile_set_boost_enabled(!rp.boost_enabled());
             return true;
         }
 
@@ -430,8 +554,10 @@ impl RenderProfileManager {
             if self.is_auto_mode() {
                 self.set_auto_mode(false);
                 let selected_rp = self.selected_render_profile();
-                let rp =
-                    RenderProfile::new(RenderProfilePreset::Vanilla, selected_rp.boost_enabled());
+                let rp = RenderProfile::new(
+                    RenderProfilePreset::LessLagDoubles,
+                    selected_rp.boost_enabled(),
+                );
                 self.select_render_profile_immediate(rp);
             } else {
                 if self.selected_render_profile().preset == RenderProfilePreset::Vanilla {
@@ -460,7 +586,7 @@ impl RenderProfileManager {
         false
     }
     pub fn recommended_render_profile(&self, is_online: bool, is_doubles: bool) -> RenderProfile {
-        let rc = RENDER_CONFIG.load();
+        let rc = &CONFIG.load().render_config;
         let mrp: &dyn MatchRenderProfiles = if is_online {
             &rc.render_profile_config.online_match
         } else {
@@ -482,7 +608,8 @@ impl RenderProfileManager {
 
         rp
     }
-    pub fn auto_select_profile(&self, is_online: bool, is_doubles: bool) {
+    pub fn refresh_profile(&self, is_online: bool, is_doubles: bool) {
+        self.is_doubles.store(is_doubles, Ordering::SeqCst);
         if !self.is_auto_mode() {
             return;
         }
@@ -491,16 +618,14 @@ impl RenderProfileManager {
         println!("AUTO SELECT RP: {:?}", rp);
     }
     fn select_render_profile_immediate(&self, rp: RenderProfile) {
-        self.selected_profile_settings.store(
-            RenderProfileSettings::from_render_profile(rp).to_bits(),
-            Ordering::SeqCst,
-        );
+        *self.selected_profile.lock().unwrap() = rp;
     }
     fn apply_render_profile_settings_immediate(rps: &RenderProfileSettings) {
         let is_emulator = is_emulator();
 
+        // apply resolution
         let _ = sync_guest::set_default_resolution_level(rps.default_resolution_level);
-        let _ = sync_guest::set_dynamic_resolution_level(rps.dynamic_resolution_level());
+        let _ = sync_guest::set_dynamic_resolution_level(rps.dynamic_resolution_level);
 
         // apply render options
         if let Some(env_flags) = sync_guest::env_flags() {
@@ -529,21 +654,12 @@ impl RenderProfileManager {
         }
 
         // set overclock profile
-        let rc = RENDER_CONFIG.load();
+        let rc = &CONFIG.load().render_config;
         if rc.overclocker && !is_emulator {
-            let oc_profile = match (RenderProfile::from_settings(&rps).preset, is_in_game()) {
-                (_, false) => OverclockProfile::Rest,
-                (
-                    RenderProfilePreset::Vanilla
-                    | RenderProfilePreset::LessLag
-                    | RenderProfilePreset::Custom,
-                    _,
-                ) => OverclockProfile::PerformanceSingles,
-                (RenderProfilePreset::LessLagUltra | RenderProfilePreset::LessLagDoubles, _) => {
-                    OverclockProfile::PerformanceFfa
-                }
+            match rps.overclock {
+                Some(oc) => sync_guest::profile::apply_profile(OverclockProfile::from_config(oc)),
+                None => sync_guest::profile::clear_profile(),
             };
-            let _ = sync_guest::profile::apply_profile(oc_profile);
         }
     }
 }
@@ -552,13 +668,13 @@ pub(crate) fn match_init() {
     let is_valid_online_mode = is_valid_online_mode();
     let is_connected = is_connected();
     let match_status = get_match_status();
+    let is_doubles = match_status == MatchStatus::Doubles;
     let in_real_online_match = is_connected && match_status != MatchStatus::Training;
 
     if in_real_online_match {
         if is_valid_online_mode {
             // apply selected profile if its a valid online match
-            RenderProfileManager::instance()
-                .auto_select_profile(true, match_status == MatchStatus::Doubles);
+            RenderProfileManager::instance().refresh_profile(true, is_doubles);
             RenderProfileManager::instance().apply_selected_profile_settings();
         } else {
             // ssbusync already enforces this, but leaving this here for clarity
@@ -567,25 +683,29 @@ pub(crate) fn match_init() {
             );
         }
     } else {
-        let rp = RenderProfileManager::instance()
-            .recommended_render_profile(false, match_status == MatchStatus::Doubles);
-        let rps = RenderProfileSettings::from_render_profile(rp);
+        let rp = RenderProfileManager::instance().recommended_render_profile(false, is_doubles);
+        let rps = RenderProfileSettings::from_render_profile(rp, is_doubles);
         RenderProfileManager::apply_render_profile_settings_immediate(&rps);
     }
 }
 
+fn apply_menu_profile() {
+    let rc = &CONFIG.load().render_config;
+    let mut rps = RenderProfileSettings::from_render_profile(rc.render_profile_config.menu, false);
+    rps.overclock = None;
+    RenderProfileManager::apply_render_profile_settings_immediate(&rps);
+}
+
 pub(crate) fn match_cleanup() {
-    let rc = RENDER_CONFIG.load();
-    let menu_rp = rc.render_profile_config.menu;
-    RenderProfileManager::apply_render_profile_settings_immediate(
-        &RenderProfileSettings::from_render_profile(menu_rp),
-    );
+    apply_menu_profile();
 }
 
 pub(super) fn on_nro_load() {
-    let rc = RENDER_CONFIG.load();
-    let menu_rp = rc.render_profile_config.menu;
-    RenderProfileManager::apply_render_profile_settings_immediate(
-        &RenderProfileSettings::from_render_profile(menu_rp),
-    );
+    apply_menu_profile();
+}
+
+pub(super) fn install() {
+    unsafe {
+        TOGGLE_FPS_BOOST_KEYBIND = CONFIG.load().key_binding_config.toggle_fps_boost;
+    }
 }

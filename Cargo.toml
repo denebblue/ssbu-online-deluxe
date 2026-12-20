@@ -1,6 +1,6 @@
 [package]
 name = "ssbu-online-deluxe"
-version = "1.4.1"
+version = "2.0.0"
 authors = ["saad-script"]
 edition = "2021"
 
@@ -16,10 +16,10 @@ dummy_connection = []
 
 [dependencies]
 skyline = { git = "https://github.com/ultimate-research/skyline-rs.git" }
-smashline = { git = "https://github.com/hdr-development/smashline.git" }
+smashline = { git = "https://github.com/hdr-development/smashline.git", tag = "v2.0.0" }
 ninput = { git = "https://github.com/blu-dev/ninput.git" }
 imgui-api = { git = "https://github.com/Coolsonickirby/imgui-api" }
-ssbu-pia-interface = { git = "https://github.com/project-ultelier/ssbu-pia-interface.git" }
+ssbu-pia-interface = { git = "https://github.com/project-ultelier/ssbu-pia-interface.git", rev = "8903c32f8ac13adedc8fed3f9bde1fb56ac29ac8" }
 ultelier = { git = "https://github.com/project-ultelier/smash-ultelier.git", rev = "9762f7736dc445495f872663cc3cc034a27d7744", default-features = false, features = ["sync-guest"] }
 log = "0.4.19"
 zerocopy = { version = "0.8.47", features = ["derive"] }

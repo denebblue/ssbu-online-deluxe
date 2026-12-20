@@ -1,5 +1,5 @@
 use crate::{
-    input_poll::InputSnapshot,
+    input::InputSnapshot,
     net::{
         is_in_valid_online_game, is_valid_online_mode, latency_slider::LatencySliderManager,
         pia::StationExt,
@@ -17,7 +17,7 @@ use ultelier::sync_guest::{self, BufferMode, IndexMode, ResolutionLevel};
 static IMGUI_EMPTY_CELL_STR: &str = "---\0";
 static IMGUI_INTERACT_TABLE_ROW_NAME_STRS: [&str; 4] =
     ["Name\0", "Ping\0", "NetLatency\0", "NetProfile\0"];
-static IMGUI_WINDOW_TITLE: &str = "Player Info\0";
+static IMGUI_WINDOW_TITLE: &str = "SSBU Online Deluxe\0";
 static IMGUI_HIDDEN_WINDOW_TITLE: &str = "##overlay_hidden\0";
 static IMGUI_PLAYER_NAME: &str = "You\0";
 static IMGUI_TABLE_ID: &str = "conn_player_info\0";
@@ -538,46 +538,40 @@ unsafe fn draw_debug_table(first_col_width: f32) {
         "BufferMode\0",
         Some(format!(
             "{:?}",
-            sync_guest::buffer_mode()
-                .unwrap_or(BufferMode::Triple)
+            sync_guest::buffer_mode().unwrap_or(BufferMode::Triple)
         )),
     );
     draw_row_str(
         "IndexMode\0",
         Some(format!(
             "{:?}",
-            sync_guest::index_mode()
-                .unwrap_or(IndexMode::TwoBehind)
+            sync_guest::index_mode().unwrap_or(IndexMode::TwoBehind)
         )),
     );
-    let default_res = sync_guest::default_resolution_level()
-        .unwrap_or(ResolutionLevel::Res1920x1080);
-    let (w, h) = default_res.to_values();
+    let default_res =
+        sync_guest::default_resolution_level().unwrap_or(ResolutionLevel::Res1920x1080);
+    let (def_w, def_h) = default_res.to_values();
     draw_row_bool("Vsync\0", sync_guest::vsync_enabled().unwrap_or(false));
     draw_row_bool(
         "RenderOpts\0",
         sync_guest::render_opts_enabled().unwrap_or(false),
     );
-    draw_row_bool(
-        "DynamicRes\0",
-        sync_guest::dynamic_resolution_enabled().unwrap_or(false),
-    );
-    draw_row_str("DefaultRes\0", Some(format!("{}x{}", w, h)));
+    let dynamic_res = sync_guest::dynamic_resolution_level()
+        .flatten()
+        .map(|r| r.to_values())
+        .map(|(w, h)| format!("{}x{}", w, h));
+    draw_row_str("DynamicRes\0", dynamic_res);
+    draw_row_str("DefaultRes\0", Some(format!("{}x{}", def_w, def_h)));
     igEndTable();
 }
 
 unsafe extern "C" fn draw() {
     OVERLAY_POLLER.poll();
     let input_snapshot = OVERLAY_POLLER.snapshot();
-    let toggle_window_buttons = check_overlay_toggle_buttons_pressed(&input_snapshot);
+    let toggle_overlay_pressed = check_overlay_toggle_buttons_pressed(&input_snapshot, true);
 
-    let magic_pressed =
-        input_snapshot.is_pressed_any(ninput::Buttons::MINUS | ninput::Buttons::PLUS);
-
-    if !toggle_window_buttons.is_empty()
-        && input_snapshot.is_pressed_with_cooldown(toggle_window_buttons)
-    {
-        toggle_window(magic_pressed);
+    if toggle_overlay_pressed {
+        toggle_window();
     }
 
     let window_state = WINDOW_STATE.load(Ordering::SeqCst);
@@ -675,15 +669,14 @@ unsafe extern "C" fn draw() {
     igPopFont();
 }
 
-pub fn toggle_window(magic_pressed: bool) {
+pub fn toggle_window() {
     let mut current = WINDOW_STATE.load(Ordering::SeqCst);
     loop {
-        let next = match (current, magic_pressed) {
-            (WINDOW_STATE_HIDDEN, _) => WINDOW_STATE_INTERACT,
-            (WINDOW_STATE_INTERACT, false) => WINDOW_STATE_PERFORMANCE,
-            (WINDOW_STATE_INTERACT, true) => WINDOW_STATE_DEBUG,
-            (WINDOW_STATE_DEBUG, _) => WINDOW_STATE_PERFORMANCE,
-            (WINDOW_STATE_PERFORMANCE, _) => WINDOW_STATE_HIDDEN,
+        let next = match current {
+            WINDOW_STATE_HIDDEN => WINDOW_STATE_INTERACT,
+            WINDOW_STATE_INTERACT => WINDOW_STATE_PERFORMANCE,
+            WINDOW_STATE_PERFORMANCE => WINDOW_STATE_DEBUG,
+            WINDOW_STATE_DEBUG => WINDOW_STATE_HIDDEN,
             _ => WINDOW_STATE_HIDDEN,
         };
         match WINDOW_STATE.compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst) {
