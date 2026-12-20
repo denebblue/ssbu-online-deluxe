@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 use serde::{de::IntoDeserializer, Deserialize, Deserializer};
 use ssbu_pia_interface::StationConnectionManager;
-use ultelier::sync_guest::{self, profile::DockedProfile, BufferMode, IndexMode, ResolutionLevel};
+use ultelier::sync_guest::{self, BufferMode, IndexMode, OverclockProfile, ResolutionLevel};
 
 use crate::{
     input_poll::InputSnapshot,
@@ -252,21 +252,29 @@ impl RenderProfileSettings {
     }
     pub fn from_env() -> Self {
         RenderProfileSettings {
-            buffer_mode: sync_guest::buffer_mode()
-                .flatten()
-                .unwrap_or(BufferMode::Triple),
-            index_mode: sync_guest::index_mode()
-                .flatten()
-                .unwrap_or(IndexMode::TwoBehind),
-            default_resolution_level: sync_guest::default_game_resolution_level()
-                .flatten()
+            buffer_mode: sync_guest::buffer_mode().unwrap_or(BufferMode::Triple),
+            index_mode: sync_guest::index_mode().unwrap_or(IndexMode::TwoBehind),
+            default_resolution_level: sync_guest::default_resolution_level()
                 .unwrap_or(ResolutionLevel::Res1920x1080),
-            dynamic_res_enabled: sync_guest::dynamic_resolution_enabled().unwrap_or(false),
+            dynamic_res_enabled: sync_guest::dynamic_resolution_level().flatten().is_some(),
             vsync_enabled: sync_guest::vsync_enabled().unwrap_or(true),
             render_opts_enabled: sync_guest::render_opts_enabled().unwrap_or(false),
             boost_enabled: sync_guest::fps_boost_enabled().unwrap_or(false),
         }
     }
+    pub(crate) fn dynamic_resolution_level(&self) -> Option<ResolutionLevel> {
+        if !self.dynamic_res_enabled || is_emulator() {
+            return None;
+        }
+
+        let level = match self.default_resolution_level {
+            ResolutionLevel::Res854x480 | ResolutionLevel::Res1024x576 => ResolutionLevel::Res854x480,
+            ResolutionLevel::Res1280x720 => ResolutionLevel::Res1024x576,
+            _ => ResolutionLevel::Res1280x720,
+        };
+        Some(level)
+    }
+
     pub fn from_bits(bits: u16) -> Option<Self> {
         Some(Self {
             buffer_mode: BufferMode::from_u32((bits & 0b11) as u32)?,
@@ -491,9 +499,8 @@ impl RenderProfileManager {
     fn apply_render_profile_settings_immediate(rps: &RenderProfileSettings) {
         let is_emulator = is_emulator();
 
-        // apply resolution
-        let _ = sync_guest::set_default_game_resolution_level(rps.default_resolution_level);
-        let _ = sync_guest::set_dynamic_resolution_enabled(rps.dynamic_res_enabled);
+        let _ = sync_guest::set_default_resolution_level(rps.default_resolution_level);
+        let _ = sync_guest::set_dynamic_resolution_level(rps.dynamic_resolution_level());
 
         // apply render options
         if let Some(env_flags) = sync_guest::env_flags() {
@@ -525,18 +532,18 @@ impl RenderProfileManager {
         let rc = RENDER_CONFIG.load();
         if rc.overclocker && !is_emulator {
             let oc_profile = match (RenderProfile::from_settings(&rps).preset, is_in_game()) {
-                (_, false) => DockedProfile::Rest,
+                (_, false) => OverclockProfile::Rest,
                 (
                     RenderProfilePreset::Vanilla
                     | RenderProfilePreset::LessLag
                     | RenderProfilePreset::Custom,
                     _,
-                ) => DockedProfile::Singles,
+                ) => OverclockProfile::PerformanceSingles,
                 (RenderProfilePreset::LessLagUltra | RenderProfilePreset::LessLagDoubles, _) => {
-                    DockedProfile::Ffa
+                    OverclockProfile::PerformanceFfa
                 }
             };
-            let _ = sync_guest::profile::apply_docked_profile(oc_profile);
+            let _ = sync_guest::profile::apply_profile(oc_profile);
         }
     }
 }

@@ -539,7 +539,6 @@ unsafe fn draw_debug_table(first_col_width: f32) {
         Some(format!(
             "{:?}",
             sync_guest::buffer_mode()
-                .flatten()
                 .unwrap_or(BufferMode::Triple)
         )),
     );
@@ -548,12 +547,10 @@ unsafe fn draw_debug_table(first_col_width: f32) {
         Some(format!(
             "{:?}",
             sync_guest::index_mode()
-                .flatten()
                 .unwrap_or(IndexMode::TwoBehind)
         )),
     );
-    let default_res = sync_guest::default_game_resolution_level()
-        .flatten()
+    let default_res = sync_guest::default_resolution_level()
         .unwrap_or(ResolutionLevel::Res1920x1080);
     let (w, h) = default_res.to_values();
     draw_row_bool("Vsync\0", sync_guest::vsync_enabled().unwrap_or(false));
