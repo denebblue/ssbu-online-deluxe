@@ -23,8 +23,13 @@ jobs:
       - name: Install Skyline build tools
         run: cargo install cargo-skyline --version 3.5.0 --locked
 
+      - name: Prepare Skyline toolchain
+        timeout-minutes: 15
+        run: cargo skyline update-std < /dev/null
+
       - name: Build the plugin
-        run: cargo skyline build --release
+        timeout-minutes: 20
+        run: cargo skyline build --release < /dev/null
 
       - name: Upload test plugin
         uses: actions/upload-artifact@v4
