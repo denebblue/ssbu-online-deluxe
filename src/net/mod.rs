@@ -1,6 +1,7 @@
 pub mod latency_slider;
 pub mod ldn;
 pub mod pia;
+mod pando;
 
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
@@ -46,6 +47,7 @@ extern "C" {
 
 #[skyline::hook(offset = 0x235aaa0, inline)]
 unsafe fn main_menu_init(_: &InlineCtx) {
+    pando::reset();
     LOCAL_ROOM_PANE_HANDLE.store(0, Ordering::SeqCst);
     ONLINE_ARENA_PANE_HANDLE.store(0, Ordering::SeqCst);
     MATCH_CONNECTION_STATUS.store(MatchConnectionStatus::Offline as u8, Ordering::SeqCst);
@@ -56,19 +58,17 @@ unsafe fn main_menu_init(_: &InlineCtx) {
 unsafe fn online_melee_any_init(_: &InlineCtx) {
     LOCAL_ROOM_PANE_HANDLE.store(0, Ordering::SeqCst);
     ONLINE_ARENA_PANE_HANDLE.store(0, Ordering::SeqCst);
-    if is_online_nextendo_redirect_active() {
-        MATCH_CONNECTION_STATUS.store(
-            MatchConnectionStatus::OnlineQuickPlay as u8,
-            Ordering::SeqCst,
-        );
-    } else {
-        MATCH_CONNECTION_STATUS.store(MatchConnectionStatus::Offline as u8, Ordering::SeqCst);
-    }
+    MATCH_CONNECTION_STATUS.store(
+        MatchConnectionStatus::OnlineQuickPlay as u8,
+        Ordering::SeqCst,
+    );
+    pando::check_redirect();
     update_match_status(MatchStatus::Inactive, false);
 }
 
 #[skyline::hook(offset = 0x22d9c40, inline)]
 unsafe fn online_bg_matchmaking_init(_: &InlineCtx) {
+    pando::reset();
     LOCAL_ROOM_PANE_HANDLE.store(0, Ordering::SeqCst);
     ONLINE_ARENA_PANE_HANDLE.store(0, Ordering::SeqCst);
     MATCH_CONNECTION_STATUS.store(MatchConnectionStatus::Offline as u8, Ordering::SeqCst);
@@ -77,6 +77,7 @@ unsafe fn online_bg_matchmaking_init(_: &InlineCtx) {
 
 #[skyline::hook(offset = 0x22d9b50, inline)]
 unsafe fn online_arena_menu_init(_: &InlineCtx) {
+    pando::reset();
     MATCH_CONNECTION_STATUS.store(MatchConnectionStatus::OnlineArena as u8, Ordering::SeqCst);
 }
 
@@ -216,7 +217,7 @@ pub fn is_valid_online_mode() -> bool {
     #[cfg(not(feature = "dummy_connection"))]
     return is_online_arena_mode()
         || is_local_online_mode()
-        || (is_online_nextendo_redirect_active() && is_online_quickplay_mode());
+        || (is_online_quickplay_mode() && is_supported_online_redirect_active());
 }
 
 #[inline]
@@ -253,6 +254,10 @@ pub fn is_in_valid_online_game() -> bool {
 #[inline]
 pub fn is_online_nextendo_redirect_active() -> bool {
     ultelier::sync_guest::is_online_nextendo_redirect_active().unwrap_or(false)
+}
+
+fn is_supported_online_redirect_active() -> bool {
+    pando::is_redirect_active() || is_online_nextendo_redirect_active()
 }
 
 pub(super) fn install() {

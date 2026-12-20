@@ -1,5 +1,22 @@
 # SSBU Online Deluxe
 
+## Pando Network edition
+
+This fork of [SSBU Online Deluxe](https://github.com/saad-script/ssbu-online-deluxe)
+adds Quickplay and Elite Smash support for Pando Network. It retains the original
+plugin name and AGPL-3.0 license.
+
+When entering Quickplay, the plugin resolves `pandoproject.net` and the game's
+authentication hostname. It enables the latency controls when the game's IPv4
+addresses belong to Pando. The check runs on a separate thread, and the result
+expires when the player leaves the mode. Existing arena and local-room behavior
+and the upstream Nextendo check are preserved.
+
+The Pando build is experimental until verified in an actual Quickplay match.
+Build artifacts are available from the Pando mod build workflow. Replace only
+`libssbu_online_deluxe.nro` in the game's Skyline plugins directory for testing.
+Keep the other required plugins installed, including `libssbusync.nro`.
+
 A performance and online enhancement mod for **Super Smash Bros. Ultimate** that introduces latency controls, render optimizations, and real-time online information.
 
 
