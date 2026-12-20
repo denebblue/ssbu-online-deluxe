@@ -12,6 +12,7 @@ addresses belong to Pando. The check runs on a separate thread, and the result
 expires when the player leaves the mode. Existing arena and local-room behavior
 and the upstream Nextendo check are preserved.
 
+This build requires SsbuSync API 3. Do not mix it with a plugin that reports API 2.
 The Pando build is experimental until verified in an actual Quickplay match.
 Build artifacts are available from the Pando mod build workflow. Replace only
 `libssbu_online_deluxe.nro` in the game's Skyline plugins directory for testing.

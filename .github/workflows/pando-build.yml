@@ -20,6 +20,21 @@ jobs:
           rustc --edition 2021 --test src/net/pando.rs -o /tmp/pando-redirect-tests
           /tmp/pando-redirect-tests
 
+      - name: Verify the locked SsbuSync API
+        run: |
+          cargo metadata --locked --format-version 1 > /tmp/pando-cargo-metadata.json
+          python3 - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          packages = json.loads(Path("/tmp/pando-cargo-metadata.json").read_text())["packages"]
+          package = next(p for p in packages if p["name"] == "ssbusync-guest")
+          source = (Path(package["manifest_path"]).parent / "src/lib.rs").read_text()
+          assert re.search(r"(?m)^pub const SSBUSYNC_API_VERSION: u32 = 3;$", source)
+          print("Locked dependency uses SsbuSync API 3")
+          PY
+
       - name: Install Skyline build tools
         run: cargo install cargo-skyline --version 3.5.0 --locked
 
